@@ -2,6 +2,8 @@ package gemini
 
 import (
 	"encoding/base64"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -89,13 +91,58 @@ func TestThoughtPartIngressPreservesSignature(t *testing.T) {
 	})
 }
 
+// Non-streamed reasoning items carry an id, like the streaming path and OpenAI. Clients key
+// output items by id (opentelemetry-instrumentation-openai drops the span on a null one).
+// The id must not look like OpenAI's rs_, which the OpenAI converter keeps on replay and
+// OpenAI rejects when it did not issue it.
+func TestNonStreamReasoningItemHasID(t *testing.T) {
+	for name, part := range map[string]*Part{
+		"thought text only":               {Thought: true, Text: "thinking"},
+		"thought text and signature":      {Thought: true, Text: "thinking", ThoughtSignature: []byte{0x01, 0x02}},
+		"signature on a non-thought part": {ThoughtSignature: []byte{0x03, 0x04}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reasoning := responsesMessagesForThoughtPart(t, part)
+			require.Len(t, reasoning, 1)
+			require.NotNil(t, reasoning[0].ID, "reasoning item id is null")
+			require.NotEmpty(t, *reasoning[0].ID)
+			require.False(t, strings.HasPrefix(*reasoning[0].ID, "rs_"), "id %q mimics an OpenAI id", *reasoning[0].ID)
+			require.Regexp(t, `^msg_\w+_reasoning_\d+$`, *reasoning[0].ID, "not the streaming path's generateItemID form")
+		})
+	}
+
+	t.Run("items of one response share the message id and differ by index", func(t *testing.T) {
+		out := convertGeminiCandidatesToResponsesOutput([]*Candidate{{Content: &Content{Parts: []*Part{
+			{Thought: true, Text: "first"}, {Text: "OK"}, {Thought: true, Text: "second"},
+		}}}}, "msg_test")
+		var ids []string
+		for _, msg := range out {
+			ids = append(ids, *msg.ID)
+		}
+		require.Len(t, ids, 3)
+		prefix := strings.TrimSuffix(ids[0], "_reasoning_0")
+		require.Regexp(t, `^msg_\w+$`, prefix)
+		require.Equal(t, []string{prefix + "_reasoning_0", prefix + "_item_1", prefix + "_reasoning_2"}, ids)
+	})
+
+	// A text-only thought replays to Gemini through the content-block path; giving it an
+	// empty ResponsesReasoning would route it to the summary path and drop the text.
+	t.Run("text-only thought still replays to Gemini", func(t *testing.T) {
+		contents, _, err := convertResponsesMessagesToGeminiContents(responsesMessagesForThoughtPart(t, &Part{Thought: true, Text: "thinking"}), "gemini-2.5-flash", schemas.Gemini)
+		require.NoError(t, err)
+		wire, err := json.Marshal(contents)
+		require.NoError(t, err)
+		require.Contains(t, string(wire), `"thought":true,"text":"thinking"`)
+	})
+}
+
 // responsesMessagesForThoughtPart runs the real ingress converter over a single
 // candidate holding one part, and returns the reasoning messages it produced.
 func responsesMessagesForThoughtPart(t *testing.T, part *Part) []schemas.ResponsesMessage {
 	t.Helper()
 	out := convertGeminiCandidatesToResponsesOutput([]*Candidate{
 		{Content: &Content{Parts: []*Part{part}}},
-	})
+	}, "msg_test")
 	var reasoning []schemas.ResponsesMessage
 	for _, msg := range out {
 		if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeReasoning {
@@ -220,4 +267,13 @@ func TestIngressSendsThoughtTextForStandaloneReasoning(t *testing.T) {
 	// signature - dropping it here loses the value Gemini needs back.
 	require.Equal(t, 1, signatures,
 		"the standalone reasoning item's signature was lost: no preceding function call consumed it")
+}
+
+// BenchmarkNonStreamReasoningOutput measures converting a thought part to a reasoning item.
+func BenchmarkNonStreamReasoningOutput(b *testing.B) {
+	candidates := []*Candidate{{Content: &Content{Parts: []*Part{{Thought: true, Text: "thinking"}, {Text: "OK"}}}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = convertGeminiCandidatesToResponsesOutput(candidates, "msg_test")
+	}
 }
